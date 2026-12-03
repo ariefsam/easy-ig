@@ -11,7 +11,9 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"gitlab.com/ariefhidayatulloh/easy-ig/reportstore"
 	"gitlab.com/ariefhidayatulloh/easy-ig/reqlog"
+	"gitlab.com/ariefhidayatulloh/easy-ig/usagestats"
 )
 
 var router *mux.Router
@@ -107,6 +109,7 @@ func main() {
 				log.Printf("reqlog: %d written, %d dropped this run", w, d)
 			}
 		}
+		usagestats.Flush() // keep the last minute of proxy/lookup counters
 		close(idle)
 	}()
 
@@ -160,6 +163,13 @@ func setupRequestLog(api *mux.Router) (*reqlog.Store, *reqlog.Dashboard, func())
 	if err != nil {
 		_ = store.Close()
 		log.Fatalf("reqlog dashboard: %v", err)
+	}
+
+	// Daily report history (written by cmd/dailyreport) at <prefix>/reports.
+	if reports, err := reportstore.Open(reportstore.Path()); err != nil {
+		log.Printf("reqlog: report history off: %v", err)
+	} else {
+		dash.SetReports(reports)
 	}
 
 	// Started only now that the dashboard is known good. RunRetention prunes

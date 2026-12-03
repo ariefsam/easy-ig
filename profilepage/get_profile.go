@@ -12,9 +12,11 @@
 //
 // Instagram serves variable HTML to logged-out clients: a full SSR page (with
 // embedded JSON and og:description), an embedded-JSON-only variant, or a
-// degraded shell (<title>Instagram</title>, no data) when the exit IP is not
-// trusted. Because Bright Data rotates its exit IP per request, we simply retry
-// the fetch a few times until a usable page comes back.
+// degraded shell (<title>Instagram</title>, no data). In practice the shell is
+// what a nonexistent account returns on every IP, so a shell is treated as
+// not-found after one fetch (no retry, no fallback proxy): retrying it was
+// most of the proxy bandwidth. Transient errors and the embedded-only variant
+// (retried for og:description's post count) still retry up to maxAttempts.
 //
 // GetWebProfile mirrors webprofile.GetWebProfile's signature so the router can
 // switch to it without any other change.
@@ -37,6 +39,7 @@ import (
 	"time"
 
 	"gitlab.com/ariefhidayatulloh/easy-ig/instagram"
+	"gitlab.com/ariefhidayatulloh/easy-ig/usagestats"
 )
 
 const (
@@ -64,25 +67,25 @@ func GetWebProfile(username string) (profile instagram.Profile, statusCode int, 
 		proxies = append(proxies, fb)
 	}
 
-	allShell := true
 	for i, p := range proxies {
 		profile, statusCode, isRestricted, err = getViaProxy(username, p)
 		if err == nil {
 			return // data (200) or a real not-found page (404)
 		}
-		if !errors.Is(err, errShellOnly) {
-			allShell = false
+		if errors.Is(err, errShellOnly) {
+			// The generic shell: an existing profile renders server-side
+			// reliably on a residential IP, so the account almost certainly
+			// does not exist. Stop here instead of paying for the fallback
+			// proxy too (each shell page is ~124 KB of proxy bandwidth, and
+			// nonexistent usernames are most of the traffic). Report 404 so
+			// the caller returns "not exist" and caches it.
+			log.Println("profilepage:", username, "shell on proxy", i, "— treating as not found")
+			usagestats.Inc("lookup.shell_notfound")
+			return instagram.Profile{IsExist: "no"}, 404, false, nil
 		}
 		log.Println("profilepage: proxy", i, "failed:", err)
 	}
-	if allShell {
-		// Only the generic shell on every proxy across all retries: the account
-		// almost certainly does not exist. Report 404 so the caller returns
-		// "not exist" and caches it, instead of a retried system error.
-		log.Println("profilepage:", username, "only shells on all proxies — treating as not found")
-		return instagram.Profile{IsExist: "no"}, 404, false, nil
-	}
-	return
+	return // only transient errors on every proxy: not cached, caller may retry
 }
 
 func getViaProxy(username, proxy string) (profile instagram.Profile, statusCode int, isRestricted bool, err error) {
@@ -94,6 +97,7 @@ func getViaProxy(username, proxy string) (profile instagram.Profile, statusCode 
 			return profile, 0, false, perr
 		}
 		transport.Proxy = http.ProxyURL(pu)
+		transport.DialContext = usagestats.DialContext("profilepage") // measures paid proxy bytes
 		log.Println("profilepage: using proxy:", pu.Redacted()) // Redacted hides credentials
 	}
 	client := &http.Client{Transport: transport, Jar: jar, Timeout: 60 * time.Second}
@@ -150,16 +154,20 @@ func getViaProxy(username, proxy string) (profile instagram.Profile, statusCode 
 			err = fmt.Errorf("profilepage: no og:description for %s (attempt %d)", username, attempt)
 			continue
 		}
-		// Degraded shell (no data, not a not-found page) — retry a fresh IP.
+		// Degraded shell (no data, not a not-found page). Do not retry: a
+		// nonexistent account returns the shell on every IP, and retries on
+		// this client reuse the same keep-alive tunnel (same exit IP) anyway,
+		// so each retry only burns ~124 KB of proxy bandwidth.
 		sawShell = true
 		err = fmt.Errorf("profilepage: degraded shell for %s (attempt %d)", username, attempt)
+		break
 	}
 	if haveBest {
 		return best, 200, bestRestricted, nil // embedded data; post count may be 0
 	}
 	if sawShell {
-		// Every 200 response was the generic shell. Signal "likely nonexistent"
-		// so GetWebProfile can decide across all proxies.
+		// The page was the generic shell. Signal "likely nonexistent" so
+		// GetWebProfile reports 404 without trying the fallback proxy.
 		return profile, statusCode, false, errShellOnly
 	}
 	// Only transient network/proxy errors (no page seen at all) — surface them
@@ -184,6 +192,7 @@ func doGet(client *http.Client, address string, navigate bool) ([]byte, int, err
 		req.Header.Set("Sec-Fetch-Site", "none")
 		req.Header.Set("Upgrade-Insecure-Requests", "1")
 	}
+	usagestats.Inc("proxy.profilepage.http_reqs")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err

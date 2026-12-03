@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitlab.com/ariefhidayatulloh/easy-ig/instagram"
+	"gitlab.com/ariefhidayatulloh/easy-ig/usagestats"
 )
 
 const igUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -44,13 +45,14 @@ func newIgHTTPClient() *http.Client {
 		myClient = &http.Client{
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyURL(proxyURL),
+				DialContext:           usagestats.DialContext("getpost"), // measures paid proxy bytes
 				TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 				ResponseHeaderTimeout: time.Second * 100,
 			},
 			Timeout: time.Second * 100,
 		}
 
-		log.Println("Using proxy: ", proxyURL)
+		log.Println("Using proxy: ", proxyURL.Redacted()) // Redacted hides credentials
 	}
 	return myClient
 }

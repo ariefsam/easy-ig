@@ -1,0 +1,28 @@
+{{define "report.html"}}
+{{template "head" (dict "Title" (printf "Report %s" .Report.Day) "Prefix" .Prefix)}}
+<p style="margin-bottom:.6rem"><a href="{{.Prefix}}/reports">← All reports</a></p>
+<h1>{{.Report.Subject}}</h1>
+
+<div class="card">
+  <dl class="kv">
+    <dt>Day (UTC)</dt><dd>{{.Report.Day}}</dd>
+    <dt>Generated</dt><dd>{{fmtTime .Report.CreatedAt}} {{zone}}</dd>
+    <dt>Email</dt>
+    <dd>
+      {{if .Report.SendError}}<span class="pill s5">failed</span> {{.Report.SendError}}
+      {{else if .Report.SentAt.IsZero}}<span class="muted">not sent (stored only)</span>
+      {{else}}sent {{fmtTime .Report.SentAt}} {{zone}} to {{.Report.Recipients}} recipient(s){{end}}
+    </dd>
+    <dt>Versions</dt>
+    <dd><a href="{{.Prefix}}/reports/raw?day={{.Report.Day}}" target="_blank" rel="noopener">HTML</a> ·
+        <a href="{{.Prefix}}/reports/raw?day={{.Report.Day}}&amp;format=text" target="_blank" rel="noopener">plain text</a></dd>
+  </dl>
+</div>
+
+<div class="card" style="padding:0;overflow:hidden">
+  <iframe src="{{.Prefix}}/reports/raw?day={{.Report.Day}}" sandbox
+          title="Report {{.Report.Day}}"
+          style="display:block;width:100%;height:2100px;border:0;background:#fff"></iframe>
+</div>
+{{template "foot"}}
+{{end}}

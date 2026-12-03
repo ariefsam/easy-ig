@@ -15,9 +15,11 @@ import (
 	"github.com/allegro/bigcache/v3"
 	"gitlab.com/ariefhidayatulloh/easy-ig/apify"
 	"gitlab.com/ariefhidayatulloh/easy-ig/instagram"
+	"gitlab.com/ariefhidayatulloh/easy-ig/notfoundcache"
 	"gitlab.com/ariefhidayatulloh/easy-ig/profilepage"
 
 	"gitlab.com/ariefhidayatulloh/easy-ig/reqlog"
+	"gitlab.com/ariefhidayatulloh/easy-ig/usagestats"
 )
 
 type Instagram struct {
@@ -100,13 +102,14 @@ func getIgProfile(r *http.Request, username string) (profile instagram.Profile, 
 		myClient = &http.Client{
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyURL(proxyURL),
+				DialContext:           usagestats.DialContext("base64"), // measures paid proxy bytes
 				TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 				ResponseHeaderTimeout: time.Second * 100,
 			},
 			Timeout: time.Second * 100,
 		}
 
-		log.Println("Using proxy: ", proxyURL)
+		log.Println("Using proxy: ", proxyURL.Redacted()) // Redacted hides credentials
 	}
 
 	var try, maxTry int
@@ -256,7 +259,9 @@ func isAlphanumeric(input string) bool {
 
 func GetWebProfile(username string) (profile instagram.Profile, statusCode int, isRestricted bool, err error) {
 	log.Println("Checcking username: ", username)
+	usagestats.Inc("lookup.total")
 	if len(username) == 0 || strings.ContainsAny(username, "@/ ") || !isAlphanumeric(username) {
+		usagestats.Inc("lookup.invalid_username")
 		statusCode = 404
 		return
 	}
@@ -278,6 +283,7 @@ func GetWebProfile(username string) (profile instagram.Profile, statusCode int, 
 			statusCode = resp.StatusCode
 
 			log.Println("from cache, status", statusCode, ". username:", username, ". Name", profile.FullName, ". Follower", profile.Follower)
+			usagestats.Inc("lookup.mem_cache_hit")
 			return
 		}
 
@@ -285,7 +291,23 @@ func GetWebProfile(username string) (profile instagram.Profile, statusCode int, 
 
 	}
 
+	// Confirmed-nonexistent usernames are kept on disk for 24h (bigcache only
+	// holds 10 minutes), so repeats cost no proxy bandwidth.
+	if notfoundcache.Has(username) {
+		log.Println("from notfound cache, username:", username)
+		usagestats.Inc("lookup.notfound_cache_hit")
+		return instagram.Profile{IsExist: "no"}, 404, false, nil
+	}
+
 	profile, statusCode, isRestricted, err = profilepage.GetWebProfile(username)
+	switch {
+	case err != nil:
+		usagestats.Inc("lookup.fetch_error")
+	case statusCode == 404:
+		usagestats.Inc("lookup.fetched_notfound")
+	case statusCode == 200:
+		usagestats.Inc("lookup.fetched_found")
+	}
 	if err != nil {
 		log.Println(err)
 		return
@@ -298,6 +320,10 @@ func GetWebProfile(username string) (profile instagram.Profile, statusCode int, 
 	if marshalErr != nil {
 		log.Println(marshalErr)
 		return
+	}
+
+	if statusCode == 404 {
+		notfoundcache.Add(username)
 	}
 
 	if statusCode == 200 || statusCode == 404 {

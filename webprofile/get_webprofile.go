@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gitlab.com/ariefhidayatulloh/easy-ig/instagram"
+	"gitlab.com/ariefhidayatulloh/easy-ig/usagestats"
 )
 
 // lastGoodProxy is the index (into the proxy list built in GetWebProfile) of
@@ -50,11 +51,12 @@ func getWebProfileViaProxy(username string, proxy string) (profile instagram.Pro
 		myClient = &http.Client{
 			Transport: &http.Transport{
 				Proxy:           http.ProxyURL(proxyURL),
+				DialContext:     usagestats.DialContext("webprofile"), // measures paid proxy bytes
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
 		}
 
-		log.Println("Using proxy: ", proxyURL)
+		log.Println("Using proxy: ", proxyURL.Redacted()) // Redacted hides credentials
 	}
 
 	myClient.Timeout = 60 * time.Second

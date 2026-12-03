@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"gitlab.com/ariefhidayatulloh/easy-ig/reportstore"
 )
 
 //go:embed templates/*.html
@@ -22,6 +24,8 @@ type Dashboard struct {
 	auth   *Auth
 	prefix string
 	tmpl   *template.Template
+
+	reports *reportstore.Store // nil: Reports pages are off (see SetReports)
 }
 
 // NewDashboard builds the UI. prefix is the mount path, e.g. "/logs".
@@ -113,6 +117,9 @@ func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc(p+"/logout", d.handleLogout)
 	mux.Handle(p+"/stats", d.auth.Require(p+"/login", http.HandlerFunc(d.handleStats)))
 	mux.Handle(p+"/settings", d.auth.Require(p+"/login", http.HandlerFunc(d.handleSettings)))
+	mux.Handle(p+"/reports", d.auth.Require(p+"/login", http.HandlerFunc(d.handleReports)))
+	mux.Handle(p+"/reports/view", d.auth.Require(p+"/login", http.HandlerFunc(d.handleReport)))
+	mux.Handle(p+"/reports/raw", d.auth.Require(p+"/login", http.HandlerFunc(d.handleReportRaw)))
 	mux.Handle(p+"/entry", d.auth.Require(p+"/login", http.HandlerFunc(d.handleEntry)))
 	mux.Handle(p+"/", d.auth.Require(p+"/login", http.HandlerFunc(d.handleList)))
 	mux.Handle(p, http.RedirectHandler(p+"/", http.StatusMovedPermanently))

@@ -9,3 +9,10 @@ google.json
 *.db
 *.db-wal
 *.db-shm
+# local backups and secrets copies
+.env.*
+!.env.example
+*.bak
+/easy-ig.bak-*
+# daily report binary (go build -o easy-ig-report ./cmd/dailyreport)
+/easy-ig-report
