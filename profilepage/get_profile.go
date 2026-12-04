@@ -7,8 +7,15 @@
 // 404 to unauthenticated requests. The profile HTML page, by contrast, still
 // embeds the full profile JSON (new XDTUserDict schema) when the request:
 //   - goes through a residential proxy (a datacenter/server IP gets a 302), and
-//   - carries logged-out cookies (datr/mid/csrftoken/ig_did), which we mint by
-//     first hitting the homepage, and browser "navigate" headers.
+//   - carries browser "navigate" headers. Logged-out cookies minted by first
+//     hitting the homepage turned out not to be needed (2026-12-04: full data
+//     on every probe without them), so the homepage (~105 KB of proxy
+//     bandwidth) is fetched only after a non-200 profile response, or on every
+//     lookup with PROFILEPAGE_COOKIE_BOOTSTRAP=1.
+//
+// The shell is recognisable from its <title> ("Instagram", no og:description),
+// which ends ~15 KB into the ~130 KB compressed page, so the download is cut
+// there instead of paying for the whole page.
 //
 // Instagram serves variable HTML to logged-out clients: a full SSR page (with
 // embedded JSON and og:description), an embedded-JSON-only variant, or a
@@ -23,6 +30,7 @@
 package profilepage
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -98,14 +106,23 @@ func getViaProxy(username, proxy string) (profile instagram.Profile, statusCode 
 		}
 		transport.Proxy = http.ProxyURL(pu)
 		transport.DialContext = usagestats.DialContext("profilepage") // measures paid proxy bytes
-		log.Println("profilepage: using proxy:", pu.Redacted()) // Redacted hides credentials
+		log.Println("profilepage: using proxy:", pu.Redacted())       // Redacted hides credentials
 	}
 	client := &http.Client{Transport: transport, Jar: jar, Timeout: 60 * time.Second}
 
-	// Mint logged-out cookies (datr/mid/csrftoken/ig_did); Instagram serves the
-	// full SSR profile page only to a request that already carries them.
-	if _, _, e := doGet(client, "https://www.instagram.com/", false); e != nil {
-		log.Println("profilepage: cookie bootstrap failed (continuing):", e)
+	// Logged-out cookies (datr/mid/csrftoken/ig_did) from the homepage. Not
+	// needed for the profile page today, so only minted when forced by env or
+	// after a non-200 response (see the loop), before the retry.
+	bootstrapped := false
+	bootstrap := func() {
+		bootstrapped = true
+		usagestats.Inc("proxy.profilepage.bootstrap")
+		if _, _, e := doGet(client, "https://www.instagram.com/", false); e != nil {
+			log.Println("profilepage: cookie bootstrap failed (continuing):", e)
+		}
+	}
+	if os.Getenv("PROFILEPAGE_COOKIE_BOOTSTRAP") == "1" {
+		bootstrap()
 	}
 
 	// The post count lives only in og:description; the embedded JSON carries
@@ -132,8 +149,11 @@ func getViaProxy(username, proxy string) (profile instagram.Profile, statusCode 
 			return profile, 404, false, nil
 		}
 		if code != 200 {
-			// 302 (server IP), 429, 5xx — transient, retry.
+			// 302 (server IP), 429, 5xx — transient, retry, with cookies this time.
 			err = fmt.Errorf("profilepage: status %d for %s", code, username)
+			if !bootstrapped {
+				bootstrap()
+			}
 			continue
 		}
 
@@ -198,26 +218,89 @@ func doGet(client *http.Client, address string, navigate bool) ([]byte, int, err
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	if !navigate || resp.StatusCode != 200 {
+		b, err := io.ReadAll(resp.Body)
+		return b, resp.StatusCode, err
+	}
+	b, shell, err := readUntilShell(resp.Body)
+	if shell {
+		// Closing the body before EOF drops the connection (each lookup has
+		// its own transport), so the rest of the page is never downloaded.
+		usagestats.Inc("lookup.shell_early_cut")
+	}
 	return b, resp.StatusCode, err
 }
 
+// shellTitleLimit bounds how far readUntilShell looks for </title> (decoded
+// bytes; it sits ~95-110 KB in today). Past it the page is read in full.
+const shellTitleLimit = 512 << 10
+
+// readUntilShell reads a profile page, but stops as soon as the head shows it
+// is the generic shell: a <title> of just "Instagram" and no og:description
+// before it. An existing profile's title is "Name (@user) • Instagram …" and
+// its og:description comes ~9 KB in; Instagram's not-found page has its own
+// title. Anything else is read to EOF, as before.
+func readUntilShell(r io.Reader) (body []byte, shell bool, err error) {
+	var buf bytes.Buffer
+	chunk := make([]byte, 32<<10)
+	decided := false
+	for {
+		n, rerr := r.Read(chunk)
+		buf.Write(chunk[:n])
+		if !decided {
+			b := buf.Bytes()
+			if end := bytes.Index(b, []byte("</title>")); end >= 0 {
+				decided = true
+				if isShellHead(b[:end]) {
+					return b, true, nil
+				}
+			} else if buf.Len() > shellTitleLimit {
+				decided = true
+			}
+		}
+		if rerr == io.EOF {
+			return buf.Bytes(), false, nil
+		}
+		if rerr != nil {
+			return buf.Bytes(), false, rerr
+		}
+	}
+}
+
+// isShellHead reports whether head (the page up to its </title>) is the
+// generic logged-out shell.
+func isShellHead(head []byte) bool {
+	if bytes.Contains(head, []byte("og:description")) {
+		return false
+	}
+	start := bytes.LastIndex(head, []byte("<title"))
+	if start < 0 {
+		return false
+	}
+	t := head[start:]
+	gt := bytes.IndexByte(t, '>')
+	if gt < 0 {
+		return false
+	}
+	return string(bytes.TrimSpace(t[gt+1:])) == "Instagram"
+}
+
 var (
-	reFollower  = regexp.MustCompile(`"follower_count":(\d+)`)
-	reFollowing = regexp.MustCompile(`"following_count":(\d+)`)
-	reFullName  = regexp.MustCompile(`"full_name":("(?:[^"\\]|\\.)*")`)
-	reBio       = regexp.MustCompile(`"biography":("(?:[^"\\]|\\.)*")`)
-	rePic       = regexp.MustCompile(`"profile_pic_url":("(?:[^"\\]|\\.)*")`)
-	reExternal  = regexp.MustCompile(`"external_url":("(?:[^"\\]|\\.)*")`)
-	rePk        = regexp.MustCompile(`"pk":"(\d+)"`)
-	reVerified  = regexp.MustCompile(`"is_verified":(true|false)`)
-	rePrivate   = regexp.MustCompile(`"is_private":(true|false)`)
-	reOgDesc    = regexp.MustCompile(`property="og:description" content="([^"]*)"`)
-	reOgImage   = regexp.MustCompile(`property="og:image" content="([^"]*)"`)
-	reOgPosts   = regexp.MustCompile(`([\d.,]+)\s+Posts`)
-	reOgFollow  = regexp.MustCompile(`([\d.,]+[KMB]?)\s+Followers`)
+	reFollower    = regexp.MustCompile(`"follower_count":(\d+)`)
+	reFollowing   = regexp.MustCompile(`"following_count":(\d+)`)
+	reFullName    = regexp.MustCompile(`"full_name":("(?:[^"\\]|\\.)*")`)
+	reBio         = regexp.MustCompile(`"biography":("(?:[^"\\]|\\.)*")`)
+	rePic         = regexp.MustCompile(`"profile_pic_url":("(?:[^"\\]|\\.)*")`)
+	reExternal    = regexp.MustCompile(`"external_url":("(?:[^"\\]|\\.)*")`)
+	rePk          = regexp.MustCompile(`"pk":"(\d+)"`)
+	reVerified    = regexp.MustCompile(`"is_verified":(true|false)`)
+	rePrivate     = regexp.MustCompile(`"is_private":(true|false)`)
+	reOgDesc      = regexp.MustCompile(`property="og:description" content="([^"]*)"`)
+	reOgImage     = regexp.MustCompile(`property="og:image" content="([^"]*)"`)
+	reOgPosts     = regexp.MustCompile(`([\d.,]+[KMB]?)\s+Posts`)
+	reOgFollow    = regexp.MustCompile(`([\d.,]+[KMB]?)\s+Followers`)
 	reOgFollowing = regexp.MustCompile(`([\d.,]+[KMB]?)\s+Following`)
-	reOgName    = regexp.MustCompile(`Posts - (.+?) \(@`)
+	reOgName      = regexp.MustCompile(`Posts - (.+?) \(@`)
 )
 
 // isNotFoundPage reports whether the HTML is Instagram's "this user does not
@@ -249,7 +332,7 @@ func parseProfilePage(html, username string) (p instagram.Profile, isRestricted 
 
 	if og != "" {
 		if m := reOgPosts.FindStringSubmatch(og); m != nil {
-			p.TotalPost = atoiLoose(m[1])
+			p.TotalPost = parseCount(m[1]) // "32K Posts" for big accounts
 		}
 		if p.Follower == 0 {
 			if m := reOgFollow.FindStringSubmatch(og); m != nil {
